@@ -226,7 +226,7 @@ The process prints one JSON object:
 | Category | When |
 |---|---|
 | `none` | The call returned a probability. |
-| `invalid_features` | A required feature is missing, or a value is not numeric. HTTP 400. |
+| `invalid_features` | A required feature is missing, a value is not numeric, or a feature other than `V217`, `V258`, or `V265` is null. HTTP 400. |
 | `client_error` | Any other HTTP 4xx, including a body that is not the expected JSON object. |
 | `model_error` | The model raised while computing the probability. HTTP 500. |
 | `server_error` | The model is not loaded, or another HTTP 5xx that is not a model error or an unhandled exception. |
@@ -236,7 +236,9 @@ When `PREDICTIONS_BUCKET` is set, the same call writes `predictions/dt=YYYY-MM-D
 
 `predicted_class` is 1 when `fraud_probability` is at least 0.5, and 0 otherwise. That cutoff is only in the stored file. The HTTP response is still the probability alone. On a failed call both fields are null.
 
-`features` is the `X` object the client sent. Those fields are the model's engineered inputs (rates, aggregates, and `amount_cents` in `src/features.py`), not a card number, name, or email address, so the record keeps them for later analysis. A call that fails before the body is accepted stores `features` as null.
+`features` is the `X` object the client sent, including nulls. Those fields are the model's engineered inputs (rates, aggregates, and `amount_cents` in `src/features.py`), not a card number, name, or email address, so the record keeps them for later analysis. A call that fails before the body is accepted stores `features` as null.
+
+Before scoring, nulls on `V217`, `V258`, and `V265` are replaced with the mean of the non-null values for that feature in `artifacts/payload_test.json`. Those three means live in `FEATURE_AVERAGES` in `src/inference.py`. The model sees the filled values. The stored `features` object does not. A null on any other required feature is rejected. A missing key is still a missing feature, and is not filled.
 
 If the S3 write fails, the API still returns its normal response. A second log line with `event` set to `storage_error` records the reason. That line does not match the request metric filters. Local runs and tests leave `PREDICTIONS_BUCKET` unset and skip the upload.
 
