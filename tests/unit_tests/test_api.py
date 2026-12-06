@@ -4,13 +4,25 @@ import math
 import pytest
 from fastapi.testclient import TestClient
 
-from src.inference import app
+from src.features import FEATURE_ORDER
+from src.inference import FEATURE_AVERAGES, app, impute_nulls
 
 
 @pytest.fixture(scope="module")
 def client():
     with TestClient(app) as client:
         yield client
+
+
+def _complete_payload(payloads: list[dict]) -> dict:
+    """A sample row whose non-imputable features are all present and non-null."""
+    for row in payloads:
+        if all(
+            name in FEATURE_AVERAGES or row.get(name) is not None
+            for name in FEATURE_ORDER
+        ):
+            return dict(row)
+    raise AssertionError("no payload with only the three imputable features nullable")
 
 
 def _request_logs(stdout: str) -> list[dict]:
@@ -27,7 +39,7 @@ def _request_logs(stdout: str) -> list[dict]:
 def test_prediction_is_probability(client, payloads):
     response = client.post(
         "/predict",
-        json={"X": payloads[0]},
+        json={"X": _complete_payload(payloads)},
     )
 
     assert response.status_code == 200, response.text
@@ -42,7 +54,7 @@ def test_prediction_is_probability(client, payloads):
 
 
 def test_missing_feature_is_logged(client, payloads, capsys):
-    features = dict(payloads[0])
+    features = _complete_payload(payloads)
     features.pop("amount_cents")
 
     response = client.post("/predict", json={"X": features})
@@ -75,7 +87,8 @@ def test_prediction_is_stored(client, payloads, monkeypatch):
     monkeypatch.setenv("MODEL_VERSION", "test-model")
     monkeypatch.setattr("src.telemetry._s3_client", FakeS3())
 
-    response = client.post("/predict", json={"X": payloads[0]})
+    features = _complete_payload(payloads)
+    response = client.post("/predict", json={"X": features})
 
     assert response.status_code == 200, response.text
     put = stored["kwargs"]
@@ -91,7 +104,7 @@ def test_prediction_is_stored(client, payloads, monkeypatch):
     assert body["model_version"] == "test-model"
     assert body["error_category"] == "none"
     assert body["error_message"] is None
-    assert body["features"]["amount_cents"] == payloads[0]["amount_cents"]
+    assert body["features"]["amount_cents"] == features["amount_cents"]
 
 
 def test_storage_is_skipped_without_a_bucket(client, payloads, monkeypatch):
@@ -104,7 +117,7 @@ def test_storage_is_skipped_without_a_bucket(client, payloads, monkeypatch):
     monkeypatch.delenv("PREDICTIONS_BUCKET", raising=False)
     monkeypatch.setattr("src.telemetry._s3_client", FakeS3())
 
-    response = client.post("/predict", json={"X": payloads[0]})
+    response = client.post("/predict", json={"X": _complete_payload(payloads)})
 
     assert response.status_code == 200, response.text
     assert called["n"] == 0
@@ -120,7 +133,7 @@ def test_storage_failure_does_not_fail_the_request(
     monkeypatch.setenv("PREDICTIONS_BUCKET", "predictions-test")
     monkeypatch.setattr("src.telemetry._s3_client", FakeS3())
 
-    response = client.post("/predict", json={"X": payloads[0]})
+    response = client.post("/predict", json={"X": _complete_payload(payloads)})
 
     assert response.status_code == 200, response.text
     stdout = capsys.readouterr().out
@@ -132,3 +145,54 @@ def test_storage_failure_does_not_fail_the_request(
     assert len(storage_errors) == 1
     assert storage_errors[0]["request_id"] == response.headers["X-Request-ID"]
     assert "s3 down" in storage_errors[0]["error_message"]
+
+
+def test_impute_nulls_fills_three_features_without_mutating_input():
+    source = {
+        "V217": None,
+        "V258": 2.0,
+        "V265": None,
+        "amount_cents": 10,
+    }
+
+    filled = impute_nulls(source)
+
+    assert source == {
+        "V217": None,
+        "V258": 2.0,
+        "V265": None,
+        "amount_cents": 10,
+    }
+    assert filled is not source
+    assert filled["V217"] == FEATURE_AVERAGES["V217"]
+    assert filled["V258"] == 2.0
+    assert filled["V265"] == FEATURE_AVERAGES["V265"]
+    assert filled["amount_cents"] == 10
+    assert "C2" not in filled
+
+    other_null = {"V217": None, "amount_cents": None}
+    filled_other = impute_nulls(other_null)
+    assert filled_other["V217"] == FEATURE_AVERAGES["V217"]
+    assert filled_other["amount_cents"] is None
+
+
+def test_null_imputable_features_are_scored(client, payloads):
+    features = _complete_payload(payloads)
+    for name in FEATURE_AVERAGES:
+        features[name] = None
+
+    response = client.post("/predict", json={"X": features})
+
+    assert response.status_code == 200, response.text
+    prediction = response.json()["prediction"]
+    assert isinstance(prediction, (int, float))
+    assert math.isfinite(prediction)
+    assert 0 <= prediction <= 1
+
+
+def test_feature_averages_match_payload(payloads):
+    assert set(FEATURE_AVERAGES) == {"V217", "V258", "V265"}
+    for name, expected in FEATURE_AVERAGES.items():
+        values = [row[name] for row in payloads if row[name] is not None]
+        assert values
+        assert sum(values) / len(values) == pytest.approx(expected)
