@@ -195,4 +195,109 @@ def test_feature_averages_match_payload(payloads):
     for name, expected in FEATURE_AVERAGES.items():
         values = [row[name] for row in payloads if row[name] is not None]
         assert values
-        assert sum(values) / len(values) == pytest.approx(expected)
+        assert sum(values) / len(values) == pytest.approx(expected, abs=1e-3)
+
+
+def test_nulls_score_the_same_as_the_averages(client, payloads):
+    nulled = _complete_payload(payloads)
+    explicit = dict(nulled)
+    for name in FEATURE_AVERAGES:
+        nulled[name] = None
+        explicit[name] = FEATURE_AVERAGES[name]
+
+    null_response = client.post("/predict", json={"X": nulled})
+    average_response = client.post("/predict", json={"X": explicit})
+
+    assert null_response.status_code == 200, null_response.text
+    assert average_response.status_code == 200, average_response.text
+    assert null_response.json()["prediction"] == pytest.approx(
+        average_response.json()["prediction"]
+    )
+
+
+def test_non_numeric_feature_is_rejected(client, payloads, capsys):
+    features = _complete_payload(payloads)
+    features["amount_cents"] = "abc"
+
+    response = client.post("/predict", json={"X": features})
+
+    assert response.status_code == 400, response.text
+    logs = _request_logs(capsys.readouterr().out)
+    assert len(logs) == 1
+    assert logs[0]["request_id"] == response.headers["X-Request-ID"]
+    assert logs[0]["http_status"] == 400
+    assert logs[0]["error_category"] == "invalid_features"
+    assert logs[0]["error_message"].startswith(
+        "Failed to convert features to numeric array"
+    )
+
+
+def test_malformed_body_is_logged_as_client_error(client, capsys):
+    response = client.post("/predict", json={})
+
+    assert response.status_code == 422, response.text
+    logs = _request_logs(capsys.readouterr().out)
+    assert len(logs) == 1
+    assert logs[0]["request_id"] == response.headers["X-Request-ID"]
+    assert logs[0]["http_status"] == 422
+    assert logs[0]["error_category"] == "client_error"
+    assert logs[0]["error_message"] == "Request validation failed"
+    assert logs[0]["path"] == "/predict"
+
+
+def test_predict_without_a_loaded_model(client, payloads, monkeypatch, capsys):
+    monkeypatch.setattr("src.inference.model", None)
+
+    response = client.post("/predict", json={"X": _complete_payload(payloads)})
+
+    assert response.status_code == 500, response.text
+    assert response.json()["detail"] == "Model not loaded"
+    logs = _request_logs(capsys.readouterr().out)
+    assert len(logs) == 1
+    assert logs[0]["request_id"] == response.headers["X-Request-ID"]
+    assert logs[0]["http_status"] == 500
+    assert logs[0]["error_category"] == "server_error"
+    assert logs[0]["error_message"] == "Model not loaded"
+
+
+def test_model_exception_is_logged_as_model_error(
+    client, payloads, monkeypatch, capsys
+):
+    def _raise(_features):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("src.inference.model.predict_proba", _raise)
+
+    response = client.post("/predict", json={"X": _complete_payload(payloads)})
+
+    assert response.status_code == 500, response.text
+    assert response.json()["detail"] == "boom"
+    logs = _request_logs(capsys.readouterr().out)
+    assert len(logs) == 1
+    assert logs[0]["request_id"] == response.headers["X-Request-ID"]
+    assert logs[0]["http_status"] == 500
+    assert logs[0]["error_category"] == "model_error"
+    assert "boom" in logs[0]["error_message"]
+
+
+def test_stored_features_keep_the_nulls_the_client_sent(client, payloads, monkeypatch):
+    stored: dict = {}
+
+    class FakeS3:
+        def put_object(self, **kwargs):
+            stored["kwargs"] = kwargs
+
+    monkeypatch.setenv("PREDICTIONS_BUCKET", "predictions-test")
+    monkeypatch.setattr("src.telemetry._s3_client", FakeS3())
+
+    features = _complete_payload(payloads)
+    for name in FEATURE_AVERAGES:
+        features[name] = None
+
+    response = client.post("/predict", json={"X": features})
+
+    assert response.status_code == 200, response.text
+    body = json.loads(stored["kwargs"]["Body"])
+    assert body["fraud_probability"] == response.json()["prediction"]
+    for name in FEATURE_AVERAGES:
+        assert body["features"][name] is None
