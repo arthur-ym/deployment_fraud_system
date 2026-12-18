@@ -60,15 +60,38 @@ class PredictRequest(BaseModel):
     X: dict[str, Any]
 
 
+# Means of non-null values in artifacts/payload_test.json (10_000 rows).
+# Only these three features are imputed.
+FEATURE_AVERAGES: dict[str, float] = {
+    "V217": 0.739,
+    "V258": 1.389,
+    "V265": 131.466,
+}
+
+
+def impute_nulls(features: dict[str, Any]) -> dict[str, Any]:
+    """
+    Return a copy of `features` with JSON nulls on V217, V258, and V265
+    replaced by FEATURE_AVERAGES.
+
+    Those means are the average of the non-null values for each feature
+    in artifacts/payload_test.json. A present non-null value is left as
+    sent. Missing keys and nulls on any other feature are left unchanged.
+    """
+    filled = dict(features)
+    for name, average in FEATURE_AVERAGES.items():
+        if name in filled and filled[name] is None:
+            filled[name] = average
+
+    return filled
+
+
 def check_and_order_dict(features: dict[str, Any]) -> list[Any]:
     """
     Validate that `features` contains all keys in FEATURE_ORDER and
     return a list of values ordered according to FEATURE_ORDER.
     Raises HTTPException(400) if validation fails.
     """
-    if not isinstance(features, dict):
-        raise HTTPException(status_code=400, detail="X must be an object/dictionary")
-
     values: list[Any] = []
     missing: list[str] = []
     for name in FEATURE_ORDER:
@@ -162,15 +185,18 @@ def predict(req: PredictRequest, request: Request) -> dict:
 
     Expects JSON like:
       {"X": {"feature_name": value, ...}}
-    The endpoint will check that all required features are present,
-    order them according to FEATURE_ORDER, and convert to a numeric list.
+    V217, V258, and V265 may be null. Those nulls are filled with
+    FEATURE_AVERAGES, the mean of non-null rows in the sample payloads.
+    Every feature must be present. Values are then ordered according to
+    FEATURE_ORDER and converted to a numeric list.
+    The stored request keeps the JSON the client sent, including nulls.
     """
     request.state.features = req.X
     if model is None:
         _fail(request, 500, "server_error", "Model not loaded")
 
     try:
-        ordered_values = check_and_order_dict(req.X)
+        ordered_values = check_and_order_dict(impute_nulls(req.X))
         features = np.array(ordered_values, dtype=float).reshape(1, -1)
     except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)

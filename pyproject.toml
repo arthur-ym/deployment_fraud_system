@@ -22,6 +22,9 @@ dev = [
     "pre-commit>=4.7.0",
     "httpx2>=2.16.0",
     "cfn-lint>=1.60.0",
+    "pandas",
+    "pyarrow",
+    "matplotlib",
 ]
 
 [tool.pytest.ini_options]
